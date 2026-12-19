@@ -7,6 +7,7 @@ using Microsoft.Xrm.Sdk.Messages;
 using Microsoft.Xrm.Sdk.Query;
 using VNEXTInternshipCRM.Plugins.Constants;
 using VNEXTInternshipCRM.Plugins.CustomApis;
+using VNEXTInternshipCRM.Plugins.Guards;
 using VNEXTInternshipCRM.Plugins.Services;
 
 namespace VNEXTInternshipCRM.Runner
@@ -522,6 +523,148 @@ namespace VNEXTInternshipCRM.Runner
                 AssertEqual(SC.AR_Superseded, env.Store[req2].GetAttributeValue<OptionSetValue>(E.AR_Result).Value, "Pending superseded on Line change");
             });
 
+            // ── E2E (M1 -> M5): Full CRM Lifecycle through Live Guards & Custom APIs ─
+            Run("E2E (M1->M5): Lead -> Qualify -> Stage/Line -> Submit -> Worker Approve -> Won -> PostClose/Activity Guards", () =>
+            {
+                var env = CreateM5Harness();
+                env.EnablePipelineGuards = true;
+                env.SeedBpfMetadata();
+                var repSvc = env.AsUser(env.RepA1Id);
+                var adminSvc = env.AsUser(env.SalesAdminId);
+
+                // 1) Admin creates Product in Catalog (PL01 validates SKU & 4-decimal price)
+                var prodId = adminSvc.Create(new Entity(E.Product)
+                {
+                    [E.Prod_Name] = "Enterprise License Pack",
+                    [E.Prod_SKU] = "VNEXT-ENT-2026",
+                    [E.Prod_Description] = "Annual enterprise CRM subscription",
+                    [E.Prod_UnitPrice] = new Money(20000.0000m),
+                    [E.StateCode] = new OptionSetValue(SC.Active),
+                    [E.TransactionCurrencyId] = env.BaseCurrencyRef
+                });
+
+                // 2) Rep A1 captures Lead (PL02 sets Source=Referral, Rating=Warm) & marks Contacted
+                var leadId = repSvc.Create(new Entity(E.Lead)
+                {
+                    [E.Lead_Name] = "Cedar CRM Rollout",
+                    [E.Lead_LastName] = "Haddad",
+                    [E.Lead_CompanyName] = "Cedar Manufacturing",
+                    [E.Lead_Email] = "rami@cedar.example",
+                    [E.Lead_Need] = "Unified sales pipeline and approval governance",
+                    [E.Lead_NextStep] = "Discovery call scheduled",
+                    [E.Lead_NextFollowUpDate] = DateTime.UtcNow.Date.AddDays(1),
+                    [E.OwnerId] = new EntityReference(E.SystemUser, env.RepA1Id),
+                    [E.StateCode] = new OptionSetValue(SC.Active),
+                    [E.StatusCode] = new OptionSetValue(SC.Lead_New),
+                    [E.TransactionCurrencyId] = env.BaseCurrencyRef
+                });
+                AssertEqual(SC.LeadSource_Referral, env.Store[leadId].GetAttributeValue<OptionSetValue>(E.Lead_Source).Value, "Default Lead Source");
+                repSvc.Update(new Entity(E.Lead, leadId) { [E.StatusCode] = new OptionSetValue(SC.Lead_Contacted) });
+
+                // 3) PL02 blocks raw Opportunity Create & raw Line Create
+                ExpectThrows("CRM005", () => repSvc.Create(new Entity(E.Opportunity) { [E.Opp_Name] = "Bypass Opp" }));
+
+                // 4) EXT10 QualifyLead creates Account + Contact + Opportunity + BPF instance atomically
+                var qualOut = InvokeLeadApi(env, E.Api_QualifyLead, leadId, env.RepA1Id, new ParameterCollection
+                {
+                    ["ExpectedRowVersion"] = env.Store[leadId].RowVersion,
+                    ["OpportunityName"] = "Cedar CRM Enterprise Deal",
+                    ["ExpectedCloseDate"] = DateTime.UtcNow.Date.AddDays(30)
+                });
+                var oppId = (Guid)qualOut["OpportunityId"];
+                AssertEqual(false, (bool)qualOut["WasAlreadyQualified"], "First qualification");
+                AssertEqual(SC.Stage_Qualify, env.Store[oppId].GetAttributeValue<OptionSetValue>(E.Opp_Stage).Value, "Initial stage Qualify");
+                AssertEqual(10, env.Store[oppId].GetAttributeValue<int>(E.Opp_Probability), "Initial probability 10%");
+                AssertEqual(SC.Lead_Qualified, env.Store[leadId].GetAttributeValue<OptionSetValue>(E.StatusCode).Value, "Lead closed Qualified");
+
+                // 5) EXT11 Advance requires DecisionMaker (CRM007); ordinary Open save of DecisionMaker succeeds -> Advance Develop (30%)
+                ExpectThrows("CRM007", () => InvokeTransition(env, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Command"] = "Advance",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion
+                }));
+                repSvc.Update(new Entity(E.Opportunity, oppId) { [E.Opp_DecisionMaker] = "VP of Sales" });
+                var devOut = InvokeTransition(env, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Command"] = "Advance",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion
+                });
+                AssertEqual(SC.Stage_Develop, (int)devOut["Stage"], "Stage Develop");
+
+                // 6) EXT12 Add high-value Line (3 * 20,000 @ 10% = 54,000) -> triggers >= 50k approval gate
+                var lineId = Guid.NewGuid();
+                var lineOut = InvokeOppApi(env, E.Api_EditOpportunityLine, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Operation"] = "Add",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion,
+                    ["LineId"] = lineId,
+                    ["ProductId"] = prodId,
+                    ["Quantity"] = 3m,
+                    ["DiscountPercent"] = 10.00m
+                });
+                AssertEqual(54000.00m, (decimal)lineOut["Total"], "Authoritative Line Total");
+                ExpectThrows("CRM010", () => repSvc.Update(new Entity(E.OpportunityLine, lineId) { [E.Line_Quantity] = 1m }));
+
+                // 7) Advance Develop -> Propose (60%) -> Close (90%); Won blocked without approval (CRM012)
+                repSvc.Update(new Entity(E.Opportunity, oppId) { [E.Opp_ProposalSummary] = "3-year Enterprise CRM proposal" });
+                InvokeTransition(env, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Command"] = "Advance",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion
+                });
+                InvokeTransition(env, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Command"] = "Advance",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion
+                });
+                ExpectThrows("CRM012", () => InvokeTransition(env, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Command"] = "Won",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion,
+                    ["Comments"] = "Unapproved close attempt",
+                    ["ActualCloseDate"] = DateTime.UtcNow.Date
+                }));
+
+                // 8) M5 EXT13 Submit -> PL02 blocks raw Request PATCH -> Worker RecordDecision(Approve) -> EXT11 Won
+                var subOut = InvokeManageApproval(env, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Operation"] = "Submit",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion
+                });
+                var reqId = (Guid)subOut["RequestId"];
+                ExpectThrows("CRM013", () => repSvc.Update(new Entity(E.ApprovalRequest, reqId) { [E.AR_Result] = new OptionSetValue(SC.AR_Approved) }));
+
+                InvokeManageApproval(env, oppId, env.WorkerId, new ParameterCollection
+                {
+                    ["Operation"] = "RecordDecision",
+                    ["RequestId"] = reqId,
+                    ["ResponderEntraId"] = env.ManagerAEntraId.ToString(),
+                    ["Outcome"] = "Approve",
+                    ["Comments"] = "Approved by Sales Manager A"
+                });
+
+                var wonOut = InvokeTransition(env, oppId, env.RepA1Id, new ParameterCollection
+                {
+                    ["Command"] = "Won",
+                    ["ExpectedRowVersion"] = env.Store[oppId].RowVersion,
+                    ["Comments"] = "Customer signed final contract",
+                    ["ActualCloseDate"] = DateTime.UtcNow.Date
+                });
+                AssertEqual(SC.Opp_Won, (int)wonOut["StatusReason"], "Closed Won");
+                AssertEqual(54000.00m, env.Store[oppId].GetAttributeValue<Money>(E.Opp_ClosedAmount).Value, "Frozen ClosedAmount");
+
+                // 9) Post-close immutability (PL02) + post-close Task allowed & completed history frozen (PL03)
+                ExpectThrows("CRM006", () => repSvc.Update(new Entity(E.Opportunity, oppId) { [E.Opp_DecisionMaker] = "Tampered" }));
+                var taskId = repSvc.Create(new Entity(E.Task)
+                {
+                    ["subject"] = "Onboarding kickoff",
+                    [E.Task_Regarding] = new EntityReference(E.Opportunity, oppId),
+                    [E.StateCode] = new OptionSetValue(0)
+                });
+                repSvc.Update(new Entity(E.Task, taskId) { [E.StateCode] = new OptionSetValue(1) });
+                ExpectThrows("CRM015", () => repSvc.Update(new Entity(E.Task, taskId) { ["subject"] = "Rewrite completed task" }));
+            });
+
             Console.WriteLine("-----------------------------------------------------------------");
             Console.WriteLine($" Summary: {_passed} passed, {_failed} failed");
             Console.WriteLine("-----------------------------------------------------------------");
@@ -609,21 +752,57 @@ namespace VNEXTInternshipCRM.Runner
         }
 
         private static ParameterCollection InvokeManageApproval(
-            M5Harness env, Guid oppId, Guid callerId, ParameterCollection inputs)
-        {
-            inputs["Target"] = new EntityReference(E.Opportunity, oppId);
-            var ctx = new FakePluginContext(E.Api_ManageDealApproval, E.Opportunity, oppId, callerId, inputs);
-            new ManageDealApproval().Execute(new FakeServiceProvider(ctx, env));
-            return ctx.OutputParameters;
-        }
+            M5Harness env, Guid oppId, Guid callerId, ParameterCollection inputs) =>
+            InvokeOppApi(env, E.Api_ManageDealApproval, oppId, callerId, inputs);
 
         private static ParameterCollection InvokeTransition(
-            M5Harness env, Guid oppId, Guid callerId, ParameterCollection inputs)
+            M5Harness env, Guid oppId, Guid callerId, ParameterCollection inputs) =>
+            InvokeOppApi(env, E.Api_TransitionOpportunity, oppId, callerId, inputs);
+
+        private static ParameterCollection InvokeOppApi(
+            M5Harness env, string apiName, Guid oppId, Guid callerId, ParameterCollection inputs)
         {
             inputs["Target"] = new EntityReference(E.Opportunity, oppId);
-            var ctx = new FakePluginContext(E.Api_TransitionOpportunity, E.Opportunity, oppId, callerId, inputs);
-            new TransitionOpportunity().Execute(new FakeServiceProvider(ctx, env));
-            return ctx.OutputParameters;
+            var ctx = new FakePluginContext(apiName, E.Opportunity, oppId, callerId, inputs);
+            env.CurrentApiContext = ctx;
+            try
+            {
+                ExecuteApiPlugin(apiName, new FakeServiceProvider(ctx, env));
+                return ctx.OutputParameters;
+            }
+            finally
+            {
+                env.CurrentApiContext = null;
+            }
+        }
+
+        private static ParameterCollection InvokeLeadApi(
+            M5Harness env, string apiName, Guid leadId, Guid callerId, ParameterCollection inputs)
+        {
+            inputs["Target"] = new EntityReference(E.Lead, leadId);
+            var ctx = new FakePluginContext(apiName, E.Lead, leadId, callerId, inputs);
+            env.CurrentApiContext = ctx;
+            try
+            {
+                ExecuteApiPlugin(apiName, new FakeServiceProvider(ctx, env));
+                return ctx.OutputParameters;
+            }
+            finally
+            {
+                env.CurrentApiContext = null;
+            }
+        }
+
+        private static void ExecuteApiPlugin(string apiName, FakeServiceProvider sp)
+        {
+            switch (apiName)
+            {
+                case E.Api_QualifyLead: new QualifyLead().Execute(sp); break;
+                case E.Api_TransitionOpportunity: new TransitionOpportunity().Execute(sp); break;
+                case E.Api_EditOpportunityLine: new EditOpportunityLine().Execute(sp); break;
+                case E.Api_ManageDealApproval: new ManageDealApproval().Execute(sp); break;
+                default: throw new NotSupportedException(apiName);
+            }
         }
 
         private sealed class M5Harness
@@ -640,9 +819,15 @@ namespace VNEXTInternshipCRM.Runner
             public readonly Guid SalesAdminId = Guid.NewGuid();
             public readonly Guid InternalWriterId = Guid.NewGuid();
             public readonly Guid WorkerId = Guid.NewGuid();
+            public readonly EntityReference BaseCurrencyRef = new EntityReference("transactioncurrency", Guid.NewGuid());
+            public bool EnablePipelineGuards;
+            public FakePluginContext CurrentApiContext;
 
             public M5Harness()
             {
+                var orgId = Guid.NewGuid();
+                Store[orgId] = new Entity("organization", orgId) { ["basecurrencyid"] = BaseCurrencyRef };
+
                 AddUser(RepA1Id, BuAId, ManagerAId, Guid.NewGuid(), "VN Sales Representative");
                 AddUser(ManagerAId, BuAId, null, ManagerAEntraId, "VN Sales Manager");
                 AddUser(ManagerBId, BuBId, null, ManagerBEntraId, "VN Sales Manager");
@@ -652,6 +837,28 @@ namespace VNEXTInternshipCRM.Runner
 
                 AddEnvVar(InternalWriterService.EnvVarInternalWriterId, InternalWriterId.ToString());
                 AddEnvVar(SecurityService.EnvVarAutomationWorkerId, WorkerId.ToString());
+            }
+
+            public void SeedBpfMetadata()
+            {
+                var wfId = Guid.NewGuid();
+                Store[wfId] = new Entity("workflow", wfId)
+                {
+                    ["primaryentity"] = E.Opportunity,
+                    ["category"] = 4,
+                    ["statecode"] = 1,
+                    ["uniquename"] = "vn_opportunitysalesprocess",
+                    ["name"] = "Opportunity Sales Process"
+                };
+                foreach (var stageName in new[] { "Qualify", "Develop", "Propose", "Close" })
+                {
+                    var stId = Guid.NewGuid();
+                    Store[stId] = new Entity("processstage", stId)
+                    {
+                        ["processid"] = wfId,
+                        ["stagename"] = stageName
+                    };
+                }
             }
 
             private void AddUser(Guid id, Guid buId, Guid? managerId, Guid entraId, params string[] roles)
@@ -685,7 +892,7 @@ namespace VNEXTInternshipCRM.Runner
                 };
             }
 
-            public IOrganizationService AsUser(Guid userId) => new InMemoryFakeOrgService(Store, UserRoles, userId, BuAId, ManagerAId, RepA1Id, SalesAdminId, InternalWriterId);
+            public IOrganizationService AsUser(Guid userId) => new InMemoryFakeOrgService(this, userId);
         }
 
         private sealed class NullTrace : ITracingService
@@ -718,19 +925,27 @@ namespace VNEXTInternshipCRM.Runner
 
         private sealed class FakePluginContext : IPluginExecutionContext
         {
-            public FakePluginContext(string messageName, string entityName, Guid entityId, Guid userId, ParameterCollection inputs)
+            public FakePluginContext(
+                string messageName,
+                string entityName,
+                Guid entityId,
+                Guid userId,
+                ParameterCollection inputs,
+                Guid? initiatingUserId = null,
+                IPluginExecutionContext parentContext = null)
             {
                 MessageName = messageName;
                 PrimaryEntityName = entityName;
                 PrimaryEntityId = entityId;
                 UserId = userId;
-                InitiatingUserId = userId;
+                InitiatingUserId = initiatingUserId ?? userId;
                 InputParameters = inputs;
+                ParentContext = parentContext;
             }
 
             public int Mode => 0;
             public int IsolationMode => 2;
-            public int Depth => 1;
+            public int Depth => ParentContext == null ? 1 : ParentContext.Depth + 1;
             public string MessageName { get; }
             public string PrimaryEntityName { get; }
             public Guid? RequestId => Guid.NewGuid();
@@ -753,51 +968,37 @@ namespace VNEXTInternshipCRM.Runner
             public bool IsInTransaction => true;
             public Guid OperationId => Guid.NewGuid();
             public DateTime OperationCreatedOn => DateTime.UtcNow;
-            public IPluginExecutionContext ParentContext => null;
-            public int Stage => 30;
+            public IPluginExecutionContext ParentContext { get; }
+            public int Stage => ParentContext == null ? 30 : 10;
         }
 
         private sealed class InMemoryFakeOrgService : IOrganizationService
         {
             public readonly Dictionary<Guid, Entity> Store;
-            private readonly Dictionary<Guid, List<string>> _userRoles;
+            private readonly M5Harness _env;
             private readonly Guid _callerId;
-            private readonly Guid _buAId;
-            private readonly Guid _managerAId;
-            private readonly Guid _repA1Id;
-            private readonly Guid _adminId;
-            private readonly Guid _writerId;
 
             public InMemoryFakeOrgService()
             {
                 Store = new Dictionary<Guid, Entity>();
-                _userRoles = new Dictionary<Guid, List<string>>();
             }
 
-            public InMemoryFakeOrgService(
-                Dictionary<Guid, Entity> store,
-                Dictionary<Guid, List<string>> userRoles,
-                Guid callerId,
-                Guid buAId,
-                Guid managerAId,
-                Guid repA1Id,
-                Guid adminId,
-                Guid writerId)
+            public InMemoryFakeOrgService(M5Harness env, Guid callerId)
             {
-                Store = store;
-                _userRoles = userRoles;
+                _env = env;
+                Store = env.Store;
                 _callerId = callerId;
-                _buAId = buAId;
-                _managerAId = managerAId;
-                _repA1Id = repA1Id;
-                _adminId = adminId;
-                _writerId = writerId;
             }
 
             public Guid Create(Entity entity)
             {
                 var id = entity.Id == Guid.Empty ? Guid.NewGuid() : entity.Id;
                 entity.Id = id;
+                if (!entity.Contains(E.CreatedOn)) entity[E.CreatedOn] = DateTime.UtcNow;
+                if (_env != null && !entity.Contains(E.OwningBusinessUnit))
+                    entity[E.OwningBusinessUnit] = new EntityReference("businessunit", _env.BuAId);
+                DispatchGuard("Create", entity.LogicalName, id, new ParameterCollection { ["Target"] = entity }, null);
+                if (!entity.Contains(E.StateCode)) entity[E.StateCode] = new OptionSetValue(SC.Active);
                 entity.RowVersion = "1";
                 Store[id] = entity;
                 return id;
@@ -815,6 +1016,11 @@ namespace VNEXTInternshipCRM.Runner
                 Entity existing;
                 if (!Store.TryGetValue(entity.Id, out existing))
                     throw new Exception($"Entity '{entity.LogicalName}' ({entity.Id}) not found.");
+                var preClone = new Entity(existing.LogicalName, existing.Id) { RowVersion = existing.RowVersion };
+                foreach (var kv in existing.Attributes) preClone[kv.Key] = kv.Value;
+
+                DispatchGuard("Update", entity.LogicalName, entity.Id, new ParameterCollection { ["Target"] = entity }, preClone);
+
                 foreach (var kv in entity.Attributes)
                     existing[kv.Key] = kv.Value;
                 int rv;
@@ -822,7 +1028,32 @@ namespace VNEXTInternshipCRM.Runner
                 existing.RowVersion = (rv + 1).ToString();
             }
 
-            public void Delete(string entityName, Guid id) => Store.Remove(id);
+            public void Delete(string entityName, Guid id)
+            {
+                Entity existing;
+                Store.TryGetValue(id, out existing);
+                DispatchGuard("Delete", entityName, id, new ParameterCollection { ["Target"] = new EntityReference(entityName, id) }, existing);
+                Store.Remove(id);
+            }
+
+            private void DispatchGuard(string message, string entityName, Guid entityId, ParameterCollection inputs, Entity preImage)
+            {
+                if (_env == null || !_env.EnablePipelineGuards) return;
+                IPlugin guard = null;
+                if (entityName == E.Account || entityName == E.Contact || entityName == E.Product)
+                    guard = new MasterDataValidation();
+                else if (entityName == E.Task || entityName == E.PhoneCall)
+                    guard = new ActivityHistoryGuard();
+                else if (entityName == E.Lead || entityName == E.Opportunity || entityName == E.OpportunityLine ||
+                         entityName == E.ApprovalRequest || entityName == "vn_opportunitysalesprocess")
+                    guard = new SalesGuard();
+
+                if (guard == null) return;
+                var initUser = _env.CurrentApiContext != null ? _env.CurrentApiContext.InitiatingUserId : _callerId;
+                var gCtx = new FakePluginContext(message, entityName, entityId, _callerId, inputs, initUser, _env.CurrentApiContext);
+                if (preImage != null) gCtx.PreEntityImages["PreImage"] = preImage;
+                guard.Execute(new FakeServiceProvider(gCtx, _env));
+            }
 
             public OrganizationResponse Execute(OrganizationRequest request)
             {
@@ -840,11 +1071,11 @@ namespace VNEXTInternshipCRM.Runner
                     return new UpdateResponse();
                 }
 
-                if (request is RetrievePrincipalAccessRequest rpa)
+                if (request is RetrievePrincipalAccessRequest rpa && _env != null)
                 {
                     var uid = rpa.Principal.Id;
                     var rights = AccessRights.None;
-                    if (uid == _adminId || uid == _writerId)
+                    if (uid == _env.SalesAdminId || uid == _env.InternalWriterId)
                     {
                         rights = AccessRights.ReadAccess | AccessRights.WriteAccess;
                     }
@@ -854,7 +1085,7 @@ namespace VNEXTInternshipCRM.Runner
                         var buId = rec.GetAttributeValue<EntityReference>(E.OwningBusinessUnit)?.Id;
                         if (ownerId == uid)
                             rights = AccessRights.ReadAccess | AccessRights.WriteAccess;
-                        else if (uid == _managerAId && buId == _buAId)
+                        else if (uid == _env.ManagerAId && buId == _env.BuAId)
                             rights = AccessRights.ReadAccess | AccessRights.WriteAccess;
                     }
                     var resp = new RetrievePrincipalAccessResponse();
@@ -873,11 +1104,11 @@ namespace VNEXTInternshipCRM.Runner
                 var qe = query as QueryExpression;
                 if (qe == null) return new EntityCollection();
 
-                if (qe.EntityName == "role" && qe.LinkEntities.Count > 0)
+                if (qe.EntityName == "role" && qe.LinkEntities.Count > 0 && _env != null)
                 {
                     var uidCond = qe.LinkEntities[0].LinkCriteria?.Conditions?.FirstOrDefault(c => c.AttributeName == "systemuserid");
                     var uid = uidCond?.Values?.FirstOrDefault() is Guid g ? g : Guid.Empty;
-                    var roleEntities = (_userRoles.TryGetValue(uid, out var names) ? names : new List<string>())
+                    var roleEntities = (_env.UserRoles.TryGetValue(uid, out var names) ? names : new List<string>())
                         .Select(n => new Entity("role", Guid.NewGuid()) { [E.Role_Name] = n })
                         .ToList();
                     return new EntityCollection(roleEntities);
