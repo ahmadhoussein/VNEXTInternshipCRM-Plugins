@@ -1,0 +1,23 @@
+{
+  "folders": [
+    {
+      "name": "1. C# Plugins (VNEXTInternshipCRM.Plugins)",
+      "path": "VNEXTInternshipCRM.Plugins"
+    },
+    {
+      "name": "2. Power Apps Solution (VNEXTInternshipCRM.Solution)",
+      "path": "VNEXTInternshipCRM.Solution"
+    },
+    {
+      "name": "3. M4 PCF & Code App (VNEXTInternshipCRM.M4)",
+      "path": "VNEXTInternshipCRM.M4"
+    }
+  ],
+  "settings": {
+    "files.exclude": {
+      "**/bin": true,
+      "**/obj": true,
+      "**/node_modules": true
+    }
+  }
+}
