@@ -1,0 +1,21 @@
+﻿# Build artifacts
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+*.nupkg
+
+# IDE / OS
+.vs/
+*.user
+*.suo
+*.cache
+.DS_Store
+Thumbs.db
+
+# Temp / packages
+packages/
+keygen_temp.cs
+*.zip
+*.rar
